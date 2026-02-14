@@ -1,0 +1,1034 @@
+use chrono::{DateTime, Utc};
+use clap::Parser;
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEventKind},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use futures_util::{SinkExt, StreamExt};
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph, Wrap},
+    Terminal,
+};
+use serde::Deserialize;
+use std::{
+    collections::VecDeque,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+use tokio_tungstenite::connect_async;
+
+// ---------------------------------------------------------------------------
+// CLI / Config
+// ---------------------------------------------------------------------------
+
+#[derive(Parser, Debug, Clone)]
+#[command(name = "claw", about = "Polymarket BTC 5-min trading terminal")]
+struct Cli {
+    /// Polymarket condition_id for the target market
+    #[arg(long, env = "POLYMARKET_CONDITION_ID")]
+    condition_id: Option<String>,
+
+    /// Token ID to subscribe to (Yes token). Overrides condition_id lookup.
+    #[arg(long, env = "POLYMARKET_TOKEN_ID")]
+    token_id: Option<String>,
+
+    /// Tick interval in ms for UI refresh
+    #[arg(long, default_value_t = 250)]
+    tick_ms: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Gamma API types (market discovery)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct GammaMarket {
+    #[serde(default)]
+    condition_id: String,
+    #[serde(default)]
+    question: String,
+    #[serde(default)]
+    tokens: Vec<GammaToken>,
+    #[serde(default)]
+    active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GammaToken {
+    token_id: String,
+    outcome: String,
+}
+
+// ---------------------------------------------------------------------------
+// Application state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct TradeTick {
+    price: f64,
+    size: f64,
+    side: String,
+    ts: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct OrderBookState {
+    bids: Vec<(f64, f64)>, // (price, size)
+    asks: Vec<(f64, f64)>,
+    imbalance_ratio: f64,       // bid_vol / (bid_vol + ask_vol)
+    imbalance_alert: bool,      // M.A.S. flag
+    imbalance_direction: String, // "BID" or "ASK"
+}
+
+impl Default for OrderBookState {
+    fn default() -> Self {
+        Self {
+            bids: Vec::new(),
+            asks: Vec::new(),
+            imbalance_ratio: 0.5,
+            imbalance_alert: false,
+            imbalance_direction: String::new(),
+        }
+    }
+}
+
+struct AppState {
+    market_question: String,
+    _token_id: String,
+    last_price: f64,
+    price_5min_ago: f64,
+    best_bid: f64,
+    best_ask: f64,
+    sparkline: VecDeque<f64>,   // rolling price history for chart
+    trades: VecDeque<TradeTick>, // rolling trade tape
+    book: OrderBookState,
+    raw_json: VecDeque<String>, // last 20 raw JSON lines
+    connected: bool,
+    reconnect_count: u32,
+    last_update: Instant,
+    price_history_5m: VecDeque<(Instant, f64)>, // for 5-min change calc
+    status_line: String,
+}
+
+impl AppState {
+    fn new(question: String, token_id: String) -> Self {
+        Self {
+            market_question: question,
+            _token_id: token_id,
+            last_price: 0.0,
+            price_5min_ago: 0.0,
+            best_bid: 0.0,
+            best_ask: 0.0,
+            sparkline: VecDeque::with_capacity(120),
+            trades: VecDeque::with_capacity(50),
+            book: OrderBookState::default(),
+            raw_json: VecDeque::with_capacity(25),
+            connected: false,
+            reconnect_count: 0,
+            last_update: Instant::now(),
+            price_history_5m: VecDeque::with_capacity(600),
+            status_line: "Initializing...".to_string(),
+        }
+    }
+
+    fn push_price(&mut self, price: f64) {
+        if price <= 0.0 {
+            return;
+        }
+        self.last_price = price;
+        self.last_update = Instant::now();
+
+        // Sparkline (keep last 100 points)
+        if self.sparkline.len() >= 100 {
+            self.sparkline.pop_front();
+        }
+        self.sparkline.push_back(price);
+
+        // 5-min history
+        let now = Instant::now();
+        self.price_history_5m.push_back((now, price));
+        // Prune older than 6 min
+        while let Some(front) = self.price_history_5m.front() {
+            if now.duration_since(front.0) > Duration::from_secs(360) {
+                self.price_history_5m.pop_front();
+            } else {
+                break;
+            }
+        }
+        // Find price ~5 min ago
+        let target = now - Duration::from_secs(300);
+        self.price_5min_ago = self
+            .price_history_5m
+            .iter()
+            .filter(|(t, _)| *t <= target)
+            .last()
+            .map(|(_, p)| *p)
+            .unwrap_or(price);
+    }
+
+    fn push_trade(&mut self, tick: TradeTick) {
+        self.push_price(tick.price);
+        if self.trades.len() >= 50 {
+            self.trades.pop_front();
+        }
+        self.trades.push_back(tick);
+    }
+
+    fn update_book(&mut self, bids: Vec<(f64, f64)>, asks: Vec<(f64, f64)>) {
+        self.book.bids = bids;
+        self.book.asks = asks;
+
+        if let Some(b) = self.book.bids.first() {
+            self.best_bid = b.0;
+        }
+        if let Some(a) = self.book.asks.first() {
+            self.best_ask = a.0;
+        }
+
+        // M.A.S. — Market Asymmetry Signal
+        let bid_vol: f64 = self.book.bids.iter().map(|(_, s)| s).sum();
+        let ask_vol: f64 = self.book.asks.iter().map(|(_, s)| s).sum();
+        let total = bid_vol + ask_vol;
+        if total > 0.0 {
+            self.book.imbalance_ratio = bid_vol / total;
+            // Alert when ratio is outside 30-70%
+            self.book.imbalance_alert =
+                self.book.imbalance_ratio < 0.30 || self.book.imbalance_ratio > 0.70;
+            self.book.imbalance_direction = if self.book.imbalance_ratio > 0.70 {
+                "BID HEAVY".to_string()
+            } else if self.book.imbalance_ratio < 0.30 {
+                "ASK HEAVY".to_string()
+            } else {
+                "BALANCED".to_string()
+            };
+        }
+    }
+
+    fn push_raw_json(&mut self, json: &str) {
+        if self.raw_json.len() >= 20 {
+            self.raw_json.pop_front();
+        }
+        // Truncate long lines for display
+        let truncated = if json.len() > 300 {
+            format!("{}...", &json[..297])
+        } else {
+            json.to_string()
+        };
+        self.raw_json.push_back(truncated);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Market discovery via Gamma API
+// ---------------------------------------------------------------------------
+
+async fn discover_btc_market() -> Result<(String, String, String), Box<dyn std::error::Error + Send + Sync>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+
+    // Search for active BTC 5-minute markets
+    let url = "https://gamma-api.polymarket.com/markets?closed=false&limit=20&tag=crypto&order=volume&ascending=false";
+    let resp = client.get(url).send().await?;
+    let markets: Vec<GammaMarket> = resp.json().await?;
+
+    // Try to find a BTC 5-min market
+    for m in &markets {
+        let q = m.question.to_lowercase();
+        if (q.contains("btc") || q.contains("bitcoin")) && q.contains("5") && m.active {
+            if let Some(token) = m.tokens.iter().find(|t| t.outcome == "Yes") {
+                return Ok((m.condition_id.clone(), token.token_id.clone(), m.question.clone()));
+            }
+        }
+    }
+
+    // Fallback: return the first active crypto market with tokens
+    for m in &markets {
+        if m.active && !m.tokens.is_empty() {
+            let token = &m.tokens[0];
+            return Ok((m.condition_id.clone(), token.token_id.clone(), m.question.clone()));
+        }
+    }
+
+    Err("No suitable BTC market found on Polymarket".into())
+}
+
+async fn lookup_token_by_condition(
+    condition_id: &str,
+) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+
+    let url = format!(
+        "https://gamma-api.polymarket.com/markets?condition_id={}",
+        condition_id
+    );
+    let resp = client.get(&url).send().await?;
+    let markets: Vec<GammaMarket> = resp.json().await?;
+
+    if let Some(m) = markets.first() {
+        if let Some(token) = m.tokens.iter().find(|t| t.outcome == "Yes") {
+            return Ok((token.token_id.clone(), m.question.clone()));
+        }
+        if let Some(token) = m.tokens.first() {
+            return Ok((token.token_id.clone(), m.question.clone()));
+        }
+    }
+
+    Err(format!("No tokens found for condition_id {}", condition_id).into())
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket connection loop
+// ---------------------------------------------------------------------------
+
+async fn ws_loop(state: Arc<Mutex<AppState>>, token_id: String) {
+    let ws_url = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
+    let mut backoff_secs = 1u64;
+
+    loop {
+        {
+            let mut s = state.lock().await;
+            s.status_line = format!("Connecting to {}...", ws_url);
+        }
+
+        let connect_result = connect_async(ws_url).await;
+        match connect_result {
+            Ok((ws_stream, _response)) => {
+                backoff_secs = 1; // reset on success
+                let (mut write, mut read) = ws_stream.split();
+
+                {
+                    let mut s = state.lock().await;
+                    s.connected = true;
+                    s.status_line = "Connected. Subscribing...".to_string();
+                }
+
+                // Subscribe to the token
+                let sub_msg = serde_json::json!({
+                    "type": "market",
+                    "assets_ids": [&token_id],
+                });
+                let sub_text = serde_json::to_string(&sub_msg).unwrap();
+
+                if let Err(e) = write
+                    .send(tungstenite::Message::Text(sub_text.clone().into()))
+                    .await
+                {
+                    let mut s = state.lock().await;
+                    s.status_line = format!("Subscribe failed: {}", e);
+                    s.connected = false;
+                    continue;
+                }
+
+                {
+                    let mut s = state.lock().await;
+                    s.status_line = format!("Subscribed to token {}", &token_id[..token_id.len().min(16)]);
+                    s.push_raw_json(&format!(">>> SENT: {}", sub_text));
+                }
+
+                // Read loop
+                while let Some(msg_result) = read.next().await {
+                    match msg_result {
+                        Ok(tungstenite::Message::Text(text)) => {
+                            let text_str: &str = text.as_ref();
+                            let mut s = state.lock().await;
+                            s.push_raw_json(text_str);
+                            process_ws_message(&mut s, text_str);
+                        }
+                        Ok(tungstenite::Message::Ping(payload)) => {
+                            let _ = write
+                                .send(tungstenite::Message::Pong(payload))
+                                .await;
+                        }
+                        Ok(tungstenite::Message::Close(_)) => {
+                            let mut s = state.lock().await;
+                            s.status_line = "Server closed connection".to_string();
+                            s.connected = false;
+                            break;
+                        }
+                        Err(e) => {
+                            let mut s = state.lock().await;
+                            s.status_line = format!("WS error: {}", e);
+                            s.connected = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) => {
+                let mut s = state.lock().await;
+                s.status_line = format!("Connection failed: {}", e);
+                s.connected = false;
+                s.reconnect_count += 1;
+            }
+        }
+
+        // Exponential backoff (cap at 60s)
+        {
+            let mut s = state.lock().await;
+            s.status_line = format!(
+                "Reconnecting in {}s (attempt #{})...",
+                backoff_secs,
+                s.reconnect_count + 1
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(60);
+    }
+}
+
+fn process_ws_message(state: &mut AppState, raw: &str) {
+    // Try parsing as a JSON array (Polymarket often sends arrays of events)
+    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(raw) {
+        for item in &arr {
+            process_single_event(state, item);
+        }
+        return;
+    }
+
+    // Try as a single object
+    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(raw) {
+        process_single_event(state, &obj);
+    }
+}
+
+fn process_single_event(state: &mut AppState, v: &serde_json::Value) {
+    let event_type = v
+        .get("event_type")
+        .or_else(|| v.get("type"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+
+    match event_type {
+        "price_change" | "last_trade_price" | "tick_size_change" => {
+            if let Some(price_str) = v.get("price").and_then(|p| p.as_str()) {
+                if let Ok(price) = price_str.parse::<f64>() {
+                    state.push_price(price);
+                    state.status_line = format!(
+                        "Live | Price: {:.4} | {}",
+                        price,
+                        Utc::now().format("%H:%M:%S")
+                    );
+                }
+            }
+        }
+        "trade" | "last_trade" => {
+            let price = v
+                .get("price")
+                .and_then(|p| p.as_str().and_then(|s| s.parse::<f64>().ok()))
+                .unwrap_or(0.0);
+            let size = v
+                .get("size")
+                .and_then(|p| p.as_str().and_then(|s| s.parse::<f64>().ok()))
+                .unwrap_or(0.0);
+            let side = v
+                .get("side")
+                .and_then(|s| s.as_str())
+                .unwrap_or("?")
+                .to_string();
+
+            if price > 0.0 {
+                state.push_trade(TradeTick {
+                    price,
+                    size,
+                    side,
+                    ts: Utc::now(),
+                });
+                state.status_line = format!(
+                    "Live | Last trade: {:.4} x {:.2} | {}",
+                    price,
+                    size,
+                    Utc::now().format("%H:%M:%S")
+                );
+            }
+        }
+        "book" | "order_book" => {
+            let mut bids: Vec<(f64, f64)> = Vec::new();
+            let mut asks: Vec<(f64, f64)> = Vec::new();
+
+            if let Some(b_arr) = v.get("bids").and_then(|b| b.as_array()) {
+                for b in b_arr {
+                    let price = b
+                        .get("price")
+                        .and_then(|p| p.as_str().and_then(|s| s.parse().ok()))
+                        .unwrap_or(0.0);
+                    let size = b
+                        .get("size")
+                        .and_then(|p| p.as_str().and_then(|s| s.parse().ok()))
+                        .unwrap_or(0.0);
+                    if price > 0.0 {
+                        bids.push((price, size));
+                    }
+                }
+            }
+            if let Some(a_arr) = v.get("asks").and_then(|a| a.as_array()) {
+                for a in a_arr {
+                    let price = a
+                        .get("price")
+                        .and_then(|p| p.as_str().and_then(|s| s.parse().ok()))
+                        .unwrap_or(0.0);
+                    let size = a
+                        .get("size")
+                        .and_then(|p| p.as_str().and_then(|s| s.parse().ok()))
+                        .unwrap_or(0.0);
+                    if price > 0.0 {
+                        asks.push((price, size));
+                    }
+                }
+            }
+
+            // Sort bids descending, asks ascending
+            bids.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            asks.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+
+            state.update_book(bids, asks);
+        }
+        _ => {
+            // Check if there's price data at the top level regardless of type
+            if let Some(price_str) = v.get("price").and_then(|p| p.as_str()) {
+                if let Ok(price) = price_str.parse::<f64>() {
+                    if price > 0.0 && price <= 1.0 {
+                        state.push_price(price);
+                    }
+                }
+            }
+            // Check for embedded changes array (some Polymarket formats)
+            if let Some(changes) = v.get("changes").and_then(|c| c.as_array()) {
+                for change in changes {
+                    if let Some(arr) = change.as_array() {
+                        // Format: ["price", "size"] or similar
+                        if arr.len() >= 2 {
+                            if let (Some(p), Some(_s)) = (
+                                arr[0].as_str().and_then(|x| x.parse::<f64>().ok()),
+                                arr[1].as_str().and_then(|x| x.parse::<f64>().ok()),
+                            ) {
+                                if p > 0.0 && p <= 1.0 {
+                                    state.push_price(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TUI rendering
+// ---------------------------------------------------------------------------
+
+fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
+    let size = f.area();
+
+    // Main vertical layout: top panel (70%) | bottom panel (30%)
+    let main_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
+        .split(size);
+
+    // Top panel: left (price + chart) | right (book + tape)
+    let top_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(main_chunks[0]);
+
+    // Left top: price header + sparkline
+    let left_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5),  // Price header
+            Constraint::Min(5),    // Sparkline chart
+        ])
+        .split(top_chunks[0]);
+
+    // Right top: order book + trade tape
+    let right_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(top_chunks[1]);
+
+    draw_price_header(f, left_chunks[0], state);
+    draw_sparkline(f, left_chunks[1], state);
+    draw_order_book(f, right_chunks[0], state);
+    draw_trade_tape(f, right_chunks[1], state);
+    draw_raw_feed(f, main_chunks[1], state);
+}
+
+fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let price = state.last_price;
+    let change_pct = if state.price_5min_ago > 0.0 {
+        ((price - state.price_5min_ago) / state.price_5min_ago) * 100.0
+    } else {
+        0.0
+    };
+
+    let change_color = if change_pct > 0.0 {
+        Color::Green
+    } else if change_pct < 0.0 {
+        Color::Red
+    } else {
+        Color::White
+    };
+
+    let spread = if state.best_ask > state.best_bid {
+        state.best_ask - state.best_bid
+    } else {
+        0.0
+    };
+
+    let conn_indicator = if state.connected {
+        Span::styled("● LIVE", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+    } else {
+        Span::styled("○ DISCONNECTED", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+    };
+
+    let title = format!(" CLAW | {} ", &state.market_question[..state.market_question.len().min(50)]);
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" Price: {:.4}  ", price),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("5m: {:+.2}%  ", change_pct),
+                Style::default()
+                    .fg(change_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            conn_indicator,
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!(" Bid: {:.4}", state.best_bid),
+                Style::default().fg(Color::Green),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("Ask: {:.4}", state.best_ask),
+                Style::default().fg(Color::Red),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("Spread: {:.4}", spread),
+                Style::default().fg(Color::Yellow),
+            ),
+        ]),
+        Line::from(vec![Span::styled(
+            format!(" {}", state.status_line),
+            Style::default().fg(Color::DarkGray),
+        )]),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(Color::Cyan));
+
+    let paragraph = Paragraph::new(lines).block(block);
+    f.render_widget(paragraph, area);
+}
+
+fn draw_sparkline(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Price Chart (ASCII) ")
+        .border_style(Style::default().fg(Color::Cyan));
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if state.sparkline.is_empty() || inner.width < 4 || inner.height < 2 {
+        let msg = Paragraph::new(" Waiting for price data...");
+        f.render_widget(msg, inner);
+        return;
+    }
+
+    let width = inner.width as usize;
+    let _height = inner.height as usize;
+
+    // Get the last `width` data points
+    let data: Vec<f64> = state
+        .sparkline
+        .iter()
+        .rev()
+        .take(width)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    let min_val = data.iter().cloned().fold(f64::INFINITY, f64::min);
+    let max_val = data.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let range = if (max_val - min_val).abs() < 1e-10 {
+        1.0
+    } else {
+        max_val - min_val
+    };
+
+    // ASCII braille-like sparkline using block characters
+    let spark_chars = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+    let mut chart_lines: Vec<Line> = Vec::new();
+
+    // Simple single-row sparkline
+    let mut spans: Vec<Span> = Vec::new();
+    for &val in &data {
+        let normalized = ((val - min_val) / range * 7.0).round() as usize;
+        let idx = normalized.min(7);
+        let color = if val >= state.price_5min_ago {
+            Color::Green
+        } else {
+            Color::Red
+        };
+        spans.push(Span::styled(
+            spark_chars[idx].to_string(),
+            Style::default().fg(color),
+        ));
+    }
+    chart_lines.push(Line::from(spans));
+
+    // Price axis labels
+    chart_lines.push(Line::from(vec![
+        Span::styled(
+            format!("L:{:.4}", min_val),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("H:{:.4}", max_val),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("pts:{}", data.len()),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+
+    let paragraph = Paragraph::new(chart_lines);
+    f.render_widget(paragraph, inner);
+}
+
+fn draw_order_book(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let imbalance_style = if state.book.imbalance_alert {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    let imb_title = format!(
+        " Order Book | Imb: {:.0}% {} ",
+        state.book.imbalance_ratio * 100.0,
+        state.book.imbalance_direction
+    );
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(imb_title, imbalance_style))
+        .border_style(if state.book.imbalance_alert {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::Cyan)
+        });
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if state.book.bids.is_empty() && state.book.asks.is_empty() {
+        let msg = Paragraph::new(" Waiting for order book...");
+        f.render_widget(msg, inner);
+        return;
+    }
+
+    let max_size: f64 = state
+        .book
+        .bids
+        .iter()
+        .chain(state.book.asks.iter())
+        .map(|(_, s)| *s)
+        .fold(0.0, f64::max);
+
+    let bar_width = inner.width.saturating_sub(20) as usize;
+    let half_height = inner.height as usize / 2;
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Asks (top, reversed so best ask is near the middle)
+    let asks_to_show: Vec<_> = state.book.asks.iter().take(half_height).collect();
+    for (price, size) in asks_to_show.iter().rev() {
+        let bar_len = if max_size > 0.0 {
+            ((size / max_size) * bar_width as f64).round() as usize
+        } else {
+            0
+        };
+        let bar: String = "█".repeat(bar_len.min(bar_width));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:>8.4} {:>8.2} ", price, size),
+                Style::default().fg(Color::Red),
+            ),
+            Span::styled(bar, Style::default().fg(Color::Red)),
+        ]));
+    }
+
+    // Separator
+    lines.push(Line::from(vec![Span::styled(
+        format!(
+            "--- spread: {:.4} ---",
+            (state.best_ask - state.best_bid).max(0.0)
+        ),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::DIM),
+    )]));
+
+    // Bids (bottom)
+    for (price, size) in state.book.bids.iter().take(half_height) {
+        let bar_len = if max_size > 0.0 {
+            ((size / max_size) * bar_width as f64).round() as usize
+        } else {
+            0
+        };
+        let bar: String = "█".repeat(bar_len.min(bar_width));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:>8.4} {:>8.2} ", price, size),
+                Style::default().fg(Color::Green),
+            ),
+            Span::styled(bar, Style::default().fg(Color::Green)),
+        ]));
+    }
+
+    let paragraph = Paragraph::new(lines);
+    f.render_widget(paragraph, inner);
+}
+
+fn draw_trade_tape(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Trade Tape ")
+        .border_style(Style::default().fg(Color::Cyan));
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let max_lines = inner.height as usize;
+    let trades: Vec<&TradeTick> = state.trades.iter().rev().take(max_lines).collect();
+
+    let mut lines: Vec<Line> = Vec::new();
+    for t in trades.iter().rev() {
+        let side_color = if t.side.to_uppercase() == "BUY" {
+            Color::Green
+        } else if t.side.to_uppercase() == "SELL" {
+            Color::Red
+        } else {
+            Color::White
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", t.ts.format("%H:%M:%S")),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                format!("{:>4} ", t.side.to_uppercase()),
+                Style::default().fg(side_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:.4} x {:.2}", t.price, t.size),
+                Style::default().fg(Color::White),
+            ),
+        ]));
+    }
+
+    if lines.is_empty() {
+        lines.push(Line::from(" Waiting for trades..."));
+    }
+
+    let paragraph = Paragraph::new(lines);
+    f.render_widget(paragraph, inner);
+}
+
+fn draw_raw_feed(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let imbalance_json = if state.book.imbalance_alert {
+        format!(
+            " | M.A.S. ALERT: {} ({:.0}%)",
+            state.book.imbalance_direction,
+            state.book.imbalance_ratio * 100.0
+        )
+    } else {
+        String::new()
+    };
+
+    let title = format!(" Raw JSON Feed (AI Agent){} ", imbalance_json);
+
+    let alert_style = if state.book.imbalance_alert {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(title, alert_style))
+        .border_style(Style::default().fg(Color::DarkGray));
+
+    let max_lines = area.height.saturating_sub(2) as usize;
+    let lines: Vec<Line> = state
+        .raw_json
+        .iter()
+        .rev()
+        .take(max_lines)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|s| {
+            // Color-code JSON keys
+            let color = if s.contains("\"price\"") || s.contains("price_change") {
+                Color::Yellow
+            } else if s.contains("\"trade\"") || s.contains("\"last_trade\"") {
+                Color::Magenta
+            } else if s.contains("\"book\"") || s.contains("\"bids\"") {
+                Color::Blue
+            } else if s.starts_with(">>>") {
+                Color::Cyan
+            } else {
+                Color::DarkGray
+            };
+            Line::from(Span::styled(s.clone(), Style::default().fg(color)))
+        })
+        .collect();
+
+    // Append M.A.S. structured output for AI consumption
+    let mut all_lines = lines;
+    if state.book.imbalance_alert {
+        all_lines.push(Line::from(Span::styled(
+            format!(
+                "{{\"mas_alert\":true,\"direction\":\"{}\",\"imbalance_pct\":{:.1},\"bid_levels\":{},\"ask_levels\":{},\"best_bid\":{:.4},\"best_ask\":{:.4},\"spread\":{:.4}}}",
+                state.book.imbalance_direction,
+                state.book.imbalance_ratio * 100.0,
+                state.book.bids.len(),
+                state.book.asks.len(),
+                state.best_bid,
+                state.best_ask,
+                (state.best_ask - state.best_bid).max(0.0),
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    let paragraph = Paragraph::new(all_lines).block(block).wrap(Wrap { trim: true });
+    f.render_widget(paragraph, area);
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let cli = Cli::parse();
+
+    // Resolve token ID
+    let (token_id, question) = if let Some(tid) = cli.token_id {
+        (tid.clone(), format!("Token: {}...", &tid[..tid.len().min(16)]))
+    } else if let Some(cid) = cli.condition_id {
+        eprintln!("Looking up condition_id: {}...", cid);
+        match lookup_token_by_condition(&cid).await {
+            Ok((tid, q)) => (tid, q),
+            Err(e) => {
+                eprintln!("Failed to lookup condition_id: {}", e);
+                eprintln!("Falling back to auto-discovery...");
+                match discover_btc_market().await {
+                    Ok((_cid, tid, q)) => (tid, q),
+                    Err(e2) => {
+                        eprintln!("Auto-discovery also failed: {}", e2);
+                        return Err(e2);
+                    }
+                }
+            }
+        }
+    } else {
+        eprintln!("No condition_id or token_id specified. Auto-discovering BTC 5-min market...");
+        match discover_btc_market().await {
+            Ok((_cid, tid, q)) => (tid, q),
+            Err(e) => {
+                eprintln!("Auto-discovery failed: {}", e);
+                eprintln!("Provide --condition-id or --token-id, or set POLYMARKET_CONDITION_ID / POLYMARKET_TOKEN_ID env vars.");
+                return Err(e);
+            }
+        }
+    };
+
+    eprintln!("Market: {}", question);
+    eprintln!("Token ID: {}", token_id);
+
+    // Setup terminal
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let state = Arc::new(Mutex::new(AppState::new(question, token_id.clone())));
+
+    // Spawn WebSocket task
+    let ws_state = state.clone();
+    let ws_token = token_id.clone();
+    tokio::spawn(async move {
+        ws_loop(ws_state, ws_token).await;
+    });
+
+    // Main UI loop
+    let tick_duration = Duration::from_millis(cli.tick_ms);
+
+    loop {
+        // Draw
+        {
+            let s = state.lock().await;
+            terminal.draw(|f| draw_ui(f, &s))?;
+        }
+
+        // Handle input
+        if event::poll(tick_duration)? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Char('Q') => break,
+                        KeyCode::Esc => break,
+                        KeyCode::Char('c') if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Cleanup
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    eprintln!("CLAW terminal shut down cleanly.");
+    Ok(())
+}

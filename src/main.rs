@@ -39,6 +39,14 @@ struct Cli {
     #[arg(long, env = "POLYMARKET_TOKEN_ID")]
     token_id: Option<String>,
 
+    /// Event slug for RTDS activity feed filtering
+    #[arg(long, env = "POLYMARKET_EVENT_SLUG")]
+    event_slug: Option<String>,
+
+    /// Polybacktest API key for backtesting strategies
+    #[arg(long, env = "POLYBACKTEST_API_KEY")]
+    backtest_api_key: Option<String>,
+
     /// Tick interval in ms for UI refresh
     #[arg(long, default_value_t = 250)]
     tick_ms: u64,
@@ -115,10 +123,18 @@ struct AppState {
     last_update: Instant,
     price_history_5m: VecDeque<(Instant, f64)>, // for 5-min change calc
     status_line: String,
+    // RTDS feeds
+    btc_ref_price: f64,        // from crypto_prices BTCUSDT
+    btc_chainlink_price: f64,  // from crypto_prices_chainlink BTCUSDT
+    btc_ref_sparkline: VecDeque<f64>, // rolling BTC reference price history
+    rtds_connected: bool,
+    rtds_status: String,
+    // Backtest
+    backtest_api_key: Option<String>,
 }
 
 impl AppState {
-    fn new(question: String, token_id: String) -> Self {
+    fn new(question: String, token_id: String, backtest_api_key: Option<String>) -> Self {
         Self {
             market_question: question,
             _token_id: token_id,
@@ -135,6 +151,12 @@ impl AppState {
             last_update: Instant::now(),
             price_history_5m: VecDeque::with_capacity(600),
             status_line: "Initializing...".to_string(),
+            btc_ref_price: 0.0,
+            btc_chainlink_price: 0.0,
+            btc_ref_sparkline: VecDeque::with_capacity(120),
+            rtds_connected: false,
+            rtds_status: "RTDS: waiting...".to_string(),
+            backtest_api_key,
         }
     }
 
@@ -209,6 +231,17 @@ impl AppState {
                 "BALANCED".to_string()
             };
         }
+    }
+
+    fn push_btc_ref_price(&mut self, price: f64) {
+        if price <= 0.0 {
+            return;
+        }
+        self.btc_ref_price = price;
+        if self.btc_ref_sparkline.len() >= 100 {
+            self.btc_ref_sparkline.pop_front();
+        }
+        self.btc_ref_sparkline.push_back(price);
     }
 
     fn push_raw_json(&mut self, json: &str) {
@@ -525,6 +558,211 @@ fn process_single_event(state: &mut AppState, v: &serde_json::Value) {
 }
 
 // ---------------------------------------------------------------------------
+// RTDS (Real-Time Data Socket) — crypto_prices, chainlink, activity feeds
+// wss://ws-live-data.polymarket.com
+// ---------------------------------------------------------------------------
+
+async fn rtds_loop(state: Arc<Mutex<AppState>>, event_slug: Option<String>) {
+    let ws_url = "wss://ws-live-data.polymarket.com";
+    let mut backoff_secs = 1u64;
+
+    loop {
+        {
+            let mut s = state.lock().await;
+            s.rtds_status = format!("RTDS: connecting to {}...", ws_url);
+        }
+
+        let connect_result = connect_async(ws_url).await;
+        match connect_result {
+            Ok((ws_stream, _response)) => {
+                backoff_secs = 1;
+                let (mut write, mut read) = ws_stream.split();
+
+                {
+                    let mut s = state.lock().await;
+                    s.rtds_connected = true;
+                    s.rtds_status = "RTDS: connected, subscribing...".to_string();
+                }
+
+                // Build subscriptions: crypto_prices + chainlink + activity trades
+                let mut subs = vec![
+                    serde_json::json!({
+                        "topic": "crypto_prices",
+                        "type": "update",
+                        "filters": "{\"symbol\":\"BTCUSDT\"}"
+                    }),
+                    serde_json::json!({
+                        "topic": "crypto_prices_chainlink",
+                        "type": "update",
+                        "filters": "{\"symbol\":\"BTCUSDT\"}"
+                    }),
+                ];
+
+                if let Some(ref slug) = event_slug {
+                    subs.push(serde_json::json!({
+                        "topic": "activity",
+                        "type": "trades",
+                        "filters": format!("{{\"event_slug\":\"{}\"}}", slug)
+                    }));
+                }
+
+                let sub_msg = serde_json::json!({ "subscriptions": subs });
+                let sub_text = serde_json::to_string(&sub_msg).unwrap();
+
+                if let Err(e) = write
+                    .send(tungstenite::Message::Text(sub_text.clone().into()))
+                    .await
+                {
+                    let mut s = state.lock().await;
+                    s.rtds_status = format!("RTDS subscribe failed: {}", e);
+                    s.rtds_connected = false;
+                    continue;
+                }
+
+                {
+                    let mut s = state.lock().await;
+                    s.rtds_status = "RTDS: live (BTC + Chainlink + Trades)".to_string();
+                    s.push_raw_json(&format!(">>> RTDS SENT: {}", &sub_text[..sub_text.len().min(200)]));
+                }
+
+                // Read loop
+                while let Some(msg_result) = read.next().await {
+                    match msg_result {
+                        Ok(tungstenite::Message::Text(text)) => {
+                            let text_str: &str = text.as_ref();
+                            let mut s = state.lock().await;
+                            process_rtds_message(&mut s, text_str);
+                        }
+                        Ok(tungstenite::Message::Ping(payload)) => {
+                            let _ = write
+                                .send(tungstenite::Message::Pong(payload))
+                                .await;
+                        }
+                        Ok(tungstenite::Message::Close(_)) => {
+                            let mut s = state.lock().await;
+                            s.rtds_status = "RTDS: server closed".to_string();
+                            s.rtds_connected = false;
+                            break;
+                        }
+                        Err(e) => {
+                            let mut s = state.lock().await;
+                            s.rtds_status = format!("RTDS error: {}", e);
+                            s.rtds_connected = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) => {
+                let mut s = state.lock().await;
+                s.rtds_status = format!("RTDS connection failed: {}", e);
+                s.rtds_connected = false;
+            }
+        }
+
+        // Exponential backoff (cap at 60s)
+        {
+            let mut s = state.lock().await;
+            s.rtds_status = format!("RTDS: reconnecting in {}s...", backoff_secs);
+        }
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(60);
+    }
+}
+
+fn process_rtds_message(state: &mut AppState, raw: &str) {
+    let v: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+
+    let topic = v.get("topic").and_then(|t| t.as_str()).unwrap_or("");
+    let msg_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+
+    match topic {
+        "crypto_prices" => {
+            if let Some(payload) = v.get("payload") {
+                if let Some(value) = payload.get("value").and_then(|v| v.as_f64()) {
+                    state.push_btc_ref_price(value);
+                    state.rtds_status = format!(
+                        "RTDS: BTC ${:.2} | CL ${:.2} | {}",
+                        value,
+                        state.btc_chainlink_price,
+                        Utc::now().format("%H:%M:%S")
+                    );
+                }
+                // Handle initial historical dump (array of data points)
+                if let Some(data) = payload.get("data").and_then(|d| d.as_array()) {
+                    for point in data {
+                        if let Some(value) = point.get("value").and_then(|v| v.as_f64()) {
+                            state.push_btc_ref_price(value);
+                        }
+                    }
+                }
+            }
+        }
+        "crypto_prices_chainlink" => {
+            if let Some(payload) = v.get("payload") {
+                if let Some(value) = payload.get("value").and_then(|v| v.as_f64()) {
+                    state.btc_chainlink_price = value;
+                    state.rtds_status = format!(
+                        "RTDS: BTC ${:.2} | CL ${:.2} | {}",
+                        state.btc_ref_price,
+                        value,
+                        Utc::now().format("%H:%M:%S")
+                    );
+                }
+            }
+        }
+        "activity" if msg_type == "trades" || msg_type == "orders_matched" => {
+            if let Some(payload) = v.get("payload") {
+                let price = payload
+                    .get("price")
+                    .and_then(|p| p.as_f64().or_else(|| p.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or(0.0);
+                let size = payload
+                    .get("size")
+                    .and_then(|p| p.as_f64().or_else(|| p.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or(0.0);
+                let side = payload
+                    .get("side")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("?")
+                    .to_string();
+
+                if price > 0.0 {
+                    state.push_trade(TradeTick {
+                        price,
+                        size,
+                        side: side.clone(),
+                        ts: Utc::now(),
+                    });
+                    state.push_raw_json(&format!(
+                        "{{\"rtds_trade\":\"{} {:.4} x {:.2}\"}}",
+                        side, price, size
+                    ));
+                }
+            }
+        }
+        _ => {
+            // Handle subscription handler initial data dump for crypto prices
+            if let Some(symbol) = v.get("symbol").and_then(|s| s.as_str()) {
+                if symbol == "BTCUSDT" {
+                    if let Some(data) = v.get("data").and_then(|d| d.as_array()) {
+                        for point in data {
+                            if let Some(value) = point.get("value").and_then(|v| v.as_f64()) {
+                                state.push_btc_ref_price(value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TUI rendering
 // ---------------------------------------------------------------------------
 
@@ -547,7 +785,7 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),  // Price header
+            Constraint::Length(7),  // Price header (expanded for RTDS feeds)
             Constraint::Min(5),    // Sparkline chart
         ])
         .split(top_chunks[0]);
@@ -595,6 +833,12 @@ fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
 
     let title = format!(" CLAW | {} ", &state.market_question[..state.market_question.len().min(50)]);
 
+    let rtds_indicator = if state.rtds_connected {
+        Span::styled("● RTDS", Style::default().fg(Color::Green))
+    } else {
+        Span::styled("○ RTDS", Style::default().fg(Color::DarkGray))
+    };
+
     let lines = vec![
         Line::from(vec![
             Span::styled(
@@ -610,6 +854,8 @@ fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
                     .add_modifier(Modifier::BOLD),
             ),
             conn_indicator,
+            Span::raw("  "),
+            rtds_indicator,
         ]),
         Line::from(vec![
             Span::styled(
@@ -627,8 +873,28 @@ fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
                 Style::default().fg(Color::Yellow),
             ),
         ]),
+        Line::from(vec![
+            Span::styled(
+                format!(" BTC: ${:.2}", state.btc_ref_price),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("Chainlink: ${:.2}", state.btc_chainlink_price),
+                Style::default().fg(Color::Magenta),
+            ),
+            if state.btc_ref_price > 0.0 && state.btc_chainlink_price > 0.0 {
+                let delta = ((state.btc_ref_price - state.btc_chainlink_price) / state.btc_chainlink_price) * 100.0;
+                Span::styled(
+                    format!("  delta: {:+.3}%", delta),
+                    Style::default().fg(if delta.abs() > 0.1 { Color::Yellow } else { Color::DarkGray }),
+                )
+            } else {
+                Span::raw("")
+            },
+        ]),
         Line::from(vec![Span::styled(
-            format!(" {}", state.status_line),
+            format!(" {} | {}", state.status_line, state.rtds_status),
             Style::default().fg(Color::DarkGray),
         )]),
     ];
@@ -990,13 +1256,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let state = Arc::new(Mutex::new(AppState::new(question, token_id.clone())));
+    if cli.backtest_api_key.is_some() {
+        eprintln!("Backtest API key loaded (POLYBACKTEST_API_KEY)");
+    }
 
-    // Spawn WebSocket task
+    let event_slug = cli.event_slug.clone();
+
+    let state = Arc::new(Mutex::new(AppState::new(
+        question,
+        token_id.clone(),
+        cli.backtest_api_key,
+    )));
+
+    // Spawn CLOB WebSocket task
     let ws_state = state.clone();
     let ws_token = token_id.clone();
     tokio::spawn(async move {
         ws_loop(ws_state, ws_token).await;
+    });
+
+    // Spawn RTDS WebSocket task (crypto_prices, chainlink, activity)
+    let rtds_state = state.clone();
+    tokio::spawn(async move {
+        rtds_loop(rtds_state, event_slug).await;
     });
 
     // Main UI loop

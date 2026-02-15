@@ -50,6 +50,10 @@ struct Cli {
     /// Tick interval in ms for UI refresh
     #[arg(long, default_value_t = 250)]
     tick_ms: u64,
+
+    /// Headless mode: output JSON to stdout instead of TUI (for Railway / server deploy)
+    #[arg(long, env = "CLAW_HEADLESS")]
+    headless: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -129,8 +133,38 @@ struct AppState {
     btc_ref_sparkline: VecDeque<f64>, // rolling BTC reference price history
     rtds_connected: bool,
     rtds_status: String,
+    // Binance fastest feed
+    binance_btc_price: f64,
+    binance_btc_last_update: Instant,
+    binance_connected: bool,
+    binance_status: String,
+    // Edge detection: Binance leads, Polymarket RTDS lags
+    edge_signal: EdgeSignal,
     // Backtest
     backtest_api_key: Option<String>,
+}
+
+#[derive(Clone)]
+struct EdgeSignal {
+    binance_vs_rtds_delta_pct: f64,   // % diff: Binance - RTDS
+    binance_vs_rtds_lag_ms: u128,     // time since last RTDS update when Binance moves
+    edge_active: bool,                // true when delta exceeds threshold
+    edge_direction: String,           // "LONG" or "SHORT" or ""
+    edge_strength: f64,               // 0.0-1.0 normalized signal strength
+    last_edge_alert: Option<Instant>, // debounce alerts
+}
+
+impl Default for EdgeSignal {
+    fn default() -> Self {
+        Self {
+            binance_vs_rtds_delta_pct: 0.0,
+            binance_vs_rtds_lag_ms: 0,
+            edge_active: false,
+            edge_direction: String::new(),
+            edge_strength: 0.0,
+            last_edge_alert: None,
+        }
+    }
 }
 
 impl AppState {
@@ -156,6 +190,11 @@ impl AppState {
             btc_ref_sparkline: VecDeque::with_capacity(120),
             rtds_connected: false,
             rtds_status: "RTDS: waiting...".to_string(),
+            binance_btc_price: 0.0,
+            binance_btc_last_update: Instant::now(),
+            binance_connected: false,
+            binance_status: "Binance: waiting...".to_string(),
+            edge_signal: EdgeSignal::default(),
             backtest_api_key,
         }
     }
@@ -242,6 +281,71 @@ impl AppState {
             self.btc_ref_sparkline.pop_front();
         }
         self.btc_ref_sparkline.push_back(price);
+        self.recalc_edge();
+    }
+
+    fn push_binance_price(&mut self, price: f64) {
+        if price <= 0.0 {
+            return;
+        }
+        self.binance_btc_price = price;
+        self.binance_btc_last_update = Instant::now();
+        self.recalc_edge();
+    }
+
+    fn recalc_edge(&mut self) {
+        // Need both Binance and RTDS prices to detect edge
+        if self.binance_btc_price <= 0.0 || self.btc_ref_price <= 0.0 {
+            return;
+        }
+
+        let delta_pct =
+            ((self.binance_btc_price - self.btc_ref_price) / self.btc_ref_price) * 100.0;
+        self.edge_signal.binance_vs_rtds_delta_pct = delta_pct;
+
+        // How stale is the RTDS price? (Binance is always fresher)
+        // We don't track RTDS update instant separately, but the delta itself is the signal
+        self.edge_signal.binance_vs_rtds_lag_ms =
+            self.binance_btc_last_update.elapsed().as_millis();
+
+        // Edge threshold: >0.05% divergence is actionable on 5-min markets
+        let threshold = 0.05;
+        let abs_delta = delta_pct.abs();
+
+        if abs_delta > threshold {
+            // Debounce: don't re-alert within 2 seconds
+            let should_alert = match self.edge_signal.last_edge_alert {
+                Some(last) => last.elapsed() > Duration::from_secs(2),
+                None => true,
+            };
+
+            if should_alert || self.edge_signal.edge_active {
+                self.edge_signal.edge_active = true;
+                self.edge_signal.edge_direction = if delta_pct > 0.0 {
+                    "LONG".to_string() // Binance higher → market going up → buy Yes
+                } else {
+                    "SHORT".to_string() // Binance lower → market going down → buy No
+                };
+                // Strength: 0.0 at threshold, 1.0 at 0.2% delta
+                self.edge_signal.edge_strength =
+                    ((abs_delta - threshold) / 0.15).clamp(0.0, 1.0);
+                self.edge_signal.last_edge_alert = Some(Instant::now());
+
+                // Push edge alert to raw JSON feed for AI agents
+                self.push_raw_json(&format!(
+                    "{{\"edge_alert\":true,\"direction\":\"{}\",\"delta_pct\":{:.4},\"strength\":{:.2},\"binance\":{:.2},\"rtds\":{:.2}}}",
+                    self.edge_signal.edge_direction,
+                    delta_pct,
+                    self.edge_signal.edge_strength,
+                    self.binance_btc_price,
+                    self.btc_ref_price,
+                ));
+            }
+        } else {
+            self.edge_signal.edge_active = false;
+            self.edge_signal.edge_direction.clear();
+            self.edge_signal.edge_strength = 0.0;
+        }
     }
 
     fn push_raw_json(&mut self, json: &str) {
@@ -763,6 +867,89 @@ fn process_rtds_message(state: &mut AppState, raw: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Binance WebSocket — fastest BTC/USD price feed
+// wss://stream.binance.com:9443/ws/btcusdt@trade
+// ---------------------------------------------------------------------------
+
+async fn binance_ws_loop(state: Arc<Mutex<AppState>>) {
+    let ws_url = "wss://stream.binance.com:9443/ws/btcusdt@trade";
+    let mut backoff_secs = 1u64;
+
+    loop {
+        {
+            let mut s = state.lock().await;
+            s.binance_status = "Binance: connecting...".to_string();
+        }
+
+        let connect_result = connect_async(ws_url).await;
+        match connect_result {
+            Ok((ws_stream, _response)) => {
+                backoff_secs = 1;
+                let (mut write, mut read) = ws_stream.split();
+
+                {
+                    let mut s = state.lock().await;
+                    s.binance_connected = true;
+                    s.binance_status = "Binance: live".to_string();
+                }
+
+                while let Some(msg_result) = read.next().await {
+                    match msg_result {
+                        Ok(tungstenite::Message::Text(text)) => {
+                            let text_str: &str = text.as_ref();
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text_str) {
+                                // Binance trade format: {"p": "97234.50", ...}
+                                if let Some(price_str) = v.get("p").and_then(|p| p.as_str()) {
+                                    if let Ok(price) = price_str.parse::<f64>() {
+                                        let mut s = state.lock().await;
+                                        s.push_binance_price(price);
+                                        s.binance_status = format!(
+                                            "Binance: ${:.2} | {}",
+                                            price,
+                                            Utc::now().format("%H:%M:%S.%3f")
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(tungstenite::Message::Ping(payload)) => {
+                            let _ = write
+                                .send(tungstenite::Message::Pong(payload))
+                                .await;
+                        }
+                        Ok(tungstenite::Message::Close(_)) => {
+                            let mut s = state.lock().await;
+                            s.binance_status = "Binance: disconnected".to_string();
+                            s.binance_connected = false;
+                            break;
+                        }
+                        Err(e) => {
+                            let mut s = state.lock().await;
+                            s.binance_status = format!("Binance err: {}", e);
+                            s.binance_connected = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) => {
+                let mut s = state.lock().await;
+                s.binance_status = format!("Binance failed: {}", e);
+                s.binance_connected = false;
+            }
+        }
+
+        {
+            let mut s = state.lock().await;
+            s.binance_status = format!("Binance: reconnecting in {}s...", backoff_secs);
+        }
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(60);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TUI rendering
 // ---------------------------------------------------------------------------
 
@@ -785,7 +972,7 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(7),  // Price header (expanded for RTDS feeds)
+            Constraint::Length(9),  // Price header (expanded for all feeds + edge)
             Constraint::Min(5),    // Sparkline chart
         ])
         .split(top_chunks[0]);
@@ -839,6 +1026,48 @@ fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
         Span::styled("○ RTDS", Style::default().fg(Color::DarkGray))
     };
 
+    let binance_indicator = if state.binance_connected {
+        Span::styled("● BIN", Style::default().fg(Color::Green))
+    } else {
+        Span::styled("○ BIN", Style::default().fg(Color::DarkGray))
+    };
+
+    // Edge signal line
+    let edge_line = if state.edge_signal.edge_active {
+        let edge_color = if state.edge_signal.edge_strength > 0.6 {
+            Color::Red
+        } else if state.edge_signal.edge_strength > 0.3 {
+            Color::Yellow
+        } else {
+            Color::Green
+        };
+        Line::from(vec![
+            Span::styled(
+                format!(" EDGE {} ", state.edge_signal.edge_direction),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(edge_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " Binance vs RTDS: {:+.4}%  str: {:.0}%",
+                    state.edge_signal.binance_vs_rtds_delta_pct,
+                    state.edge_signal.edge_strength * 100.0,
+                ),
+                Style::default().fg(edge_color).add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        Line::from(vec![Span::styled(
+            format!(
+                " edge: {:+.4}% (inactive)",
+                state.edge_signal.binance_vs_rtds_delta_pct
+            ),
+            Style::default().fg(Color::DarkGray),
+        )])
+    };
+
     let lines = vec![
         Line::from(vec![
             Span::styled(
@@ -854,8 +1083,10 @@ fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
                     .add_modifier(Modifier::BOLD),
             ),
             conn_indicator,
-            Span::raw("  "),
+            Span::raw(" "),
             rtds_indicator,
+            Span::raw(" "),
+            binance_indicator,
         ]),
         Line::from(vec![
             Span::styled(
@@ -875,26 +1106,23 @@ fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
         ]),
         Line::from(vec![
             Span::styled(
-                format!(" BTC: ${:.2}", state.btc_ref_price),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                format!(" Binance: ${:.2}", state.binance_btc_price),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
             Span::styled(
-                format!("Chainlink: ${:.2}", state.btc_chainlink_price),
+                format!("RTDS: ${:.2}", state.btc_ref_price),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("CL: ${:.2}", state.btc_chainlink_price),
                 Style::default().fg(Color::Magenta),
             ),
-            if state.btc_ref_price > 0.0 && state.btc_chainlink_price > 0.0 {
-                let delta = ((state.btc_ref_price - state.btc_chainlink_price) / state.btc_chainlink_price) * 100.0;
-                Span::styled(
-                    format!("  delta: {:+.3}%", delta),
-                    Style::default().fg(if delta.abs() > 0.1 { Color::Yellow } else { Color::DarkGray }),
-                )
-            } else {
-                Span::raw("")
-            },
         ]),
+        edge_line,
         Line::from(vec![Span::styled(
-            format!(" {} | {}", state.status_line, state.rtds_status),
+            format!(" {} | {}", state.status_line, state.binance_status),
             Style::default().fg(Color::DarkGray),
         )]),
     ];
@@ -1249,17 +1477,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     eprintln!("Market: {}", question);
     eprintln!("Token ID: {}", token_id);
 
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
     if cli.backtest_api_key.is_some() {
         eprintln!("Backtest API key loaded (POLYBACKTEST_API_KEY)");
     }
 
+    let headless = cli.headless;
     let event_slug = cli.event_slug.clone();
 
     let state = Arc::new(Mutex::new(AppState::new(
@@ -1281,7 +1503,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         rtds_loop(rtds_state, event_slug).await;
     });
 
-    // Main UI loop
+    // Spawn Binance WebSocket task (fastest BTC price for edge detection)
+    let binance_state = state.clone();
+    tokio::spawn(async move {
+        binance_ws_loop(binance_state).await;
+    });
+
+    if headless {
+        // Headless mode: output JSON snapshots to stdout (for Railway / server deploy)
+        eprintln!("Running in headless mode (JSON output to stdout)");
+        let tick_duration = Duration::from_millis(cli.tick_ms.max(500));
+        loop {
+            tokio::time::sleep(tick_duration).await;
+            let s = state.lock().await;
+            let snapshot = serde_json::json!({
+                "ts": Utc::now().to_rfc3339(),
+                "market": s.market_question,
+                "price": s.last_price,
+                "price_5m_ago": s.price_5min_ago,
+                "best_bid": s.best_bid,
+                "best_ask": s.best_ask,
+                "spread": (s.best_ask - s.best_bid).max(0.0),
+                "binance_btc": s.binance_btc_price,
+                "rtds_btc": s.btc_ref_price,
+                "chainlink_btc": s.btc_chainlink_price,
+                "edge": {
+                    "active": s.edge_signal.edge_active,
+                    "direction": s.edge_signal.edge_direction,
+                    "delta_pct": s.edge_signal.binance_vs_rtds_delta_pct,
+                    "strength": s.edge_signal.edge_strength,
+                },
+                "book_imbalance": {
+                    "ratio": s.book.imbalance_ratio,
+                    "alert": s.book.imbalance_alert,
+                    "direction": s.book.imbalance_direction,
+                },
+                "feeds": {
+                    "clob": s.connected,
+                    "rtds": s.rtds_connected,
+                    "binance": s.binance_connected,
+                },
+                "trades_count": s.trades.len(),
+                "last_trade": s.trades.back().map(|t| serde_json::json!({
+                    "price": t.price,
+                    "size": t.size,
+                    "side": t.side,
+                })),
+            });
+            drop(s);
+            println!("{}", snapshot);
+        }
+    }
+
+    // TUI mode
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
     let tick_duration = Duration::from_millis(cli.tick_ms);
 
     loop {

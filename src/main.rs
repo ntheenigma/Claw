@@ -1,3 +1,5 @@
+mod llm;
+
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use crossterm::{
@@ -6,6 +8,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use futures_util::{SinkExt, StreamExt};
+use llm::{LlmAnalysis, LlmClient, MarketSnapshot};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
@@ -54,6 +57,22 @@ struct Cli {
     /// Headless mode: output JSON to stdout instead of TUI (for Railway / server deploy)
     #[arg(long, env = "CLAW_HEADLESS")]
     headless: bool,
+
+    /// Ollama model name for local LLM analysis
+    #[arg(long, env = "CLAW_LLM_MODEL", default_value = "llama3.2:1b")]
+    llm_model: String,
+
+    /// Ollama server URL
+    #[arg(long, env = "CLAW_OLLAMA_URL", default_value = "http://localhost:11434")]
+    ollama_url: String,
+
+    /// LLM analysis interval in seconds (how often to query the model)
+    #[arg(long, env = "CLAW_LLM_INTERVAL", default_value_t = 30)]
+    llm_interval: u64,
+
+    /// Disable LLM analysis
+    #[arg(long, env = "CLAW_NO_LLM")]
+    no_llm: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -142,6 +161,11 @@ struct AppState {
     edge_signal: EdgeSignal,
     // Backtest
     backtest_api_key: Option<String>,
+    // LLM
+    llm_analysis: LlmAnalysis,
+    llm_connected: bool,
+    llm_status: String,
+    llm_history: VecDeque<String>, // recent LLM signals for display
 }
 
 #[derive(Clone)]
@@ -196,6 +220,41 @@ impl AppState {
             binance_status: "Binance: waiting...".to_string(),
             edge_signal: EdgeSignal::default(),
             backtest_api_key,
+            llm_analysis: LlmAnalysis::default(),
+            llm_connected: false,
+            llm_status: "LLM: waiting...".to_string(),
+            llm_history: VecDeque::with_capacity(10),
+        }
+    }
+
+    fn snapshot(&self) -> MarketSnapshot {
+        let buys = self.trades.iter().filter(|t| t.side.to_uppercase() == "BUY").count();
+        let sells = self.trades.iter().filter(|t| t.side.to_uppercase() == "SELL").count();
+        MarketSnapshot {
+            market_question: self.market_question.clone(),
+            price: self.last_price,
+            price_5m_ago: self.price_5min_ago,
+            change_pct: if self.price_5min_ago > 0.0 {
+                ((self.last_price - self.price_5min_ago) / self.price_5min_ago) * 100.0
+            } else {
+                0.0
+            },
+            best_bid: self.best_bid,
+            best_ask: self.best_ask,
+            spread: (self.best_ask - self.best_bid).max(0.0),
+            book_imbalance_pct: self.book.imbalance_ratio * 100.0,
+            book_direction: self.book.imbalance_direction.clone(),
+            book_alert: self.book.imbalance_alert,
+            binance_btc: self.binance_btc_price,
+            rtds_btc: self.btc_ref_price,
+            chainlink_btc: self.btc_chainlink_price,
+            edge_active: self.edge_signal.edge_active,
+            edge_direction: self.edge_signal.edge_direction.clone(),
+            edge_delta_pct: self.edge_signal.binance_vs_rtds_delta_pct,
+            edge_strength: self.edge_signal.edge_strength,
+            recent_trades_buy: buys,
+            recent_trades_sell: sells,
+            total_trade_count: self.trades.len(),
         }
     }
 
@@ -950,16 +1009,98 @@ async fn binance_ws_loop(state: Arc<Mutex<AppState>>) {
 }
 
 // ---------------------------------------------------------------------------
+// LLM analysis loop — queries local Ollama on an interval
+// ---------------------------------------------------------------------------
+
+async fn llm_loop(state: Arc<Mutex<AppState>>, model: String, ollama_url: String, interval_secs: u64) {
+    let mut client = LlmClient::new(Some(model), Some(ollama_url));
+
+    // Wait a few seconds for market data to arrive before first analysis
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    // Health check
+    {
+        let is_healthy = client.health_check().await;
+        let mut s = state.lock().await;
+        s.llm_connected = client.connected;
+        s.llm_status = client.status.clone();
+        if !is_healthy {
+            s.llm_history.push_back(format!("WARN: {}", client.status));
+        }
+    }
+
+    loop {
+        // Wait for enough market data
+        let has_data = {
+            let s = state.lock().await;
+            s.last_price > 0.0
+        };
+
+        if has_data && client.connected {
+            // Take snapshot
+            let snapshot = {
+                let s = state.lock().await;
+                s.snapshot()
+            };
+
+            // Run analysis (this blocks until Ollama responds)
+            let analysis = client.analyze(&snapshot).await;
+
+            // Update state with results
+            {
+                let mut s = state.lock().await;
+                let signal_line = format!(
+                    "{} {} [{}] {}ms - {}",
+                    Utc::now().format("%H:%M:%S"),
+                    analysis.signal,
+                    analysis.confidence,
+                    analysis.latency_ms,
+                    analysis.reasoning,
+                );
+                if s.llm_history.len() >= 10 {
+                    s.llm_history.pop_front();
+                }
+                s.llm_history.push_back(signal_line);
+                s.llm_analysis = analysis;
+                s.llm_connected = client.connected;
+                s.llm_status = client.status.clone();
+
+                // Push to raw JSON feed for AI agents
+                let llm_json = format!(
+                    "{{\"llm_signal\":\"{}\",\"confidence\":\"{}\",\"reason\":\"{}\"}}",
+                    s.llm_analysis.signal,
+                    s.llm_analysis.confidence,
+                    s.llm_analysis.reasoning.replace('"', "'"),
+                );
+                s.push_raw_json(&llm_json);
+            }
+        } else if !client.connected {
+            // Retry health check
+            client.health_check().await;
+            let mut s = state.lock().await;
+            s.llm_connected = client.connected;
+            s.llm_status = client.status.clone();
+        }
+
+        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TUI rendering
 // ---------------------------------------------------------------------------
 
 fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
     let size = f.area();
 
-    // Main vertical layout: top panel (70%) | bottom panel (30%)
+    // Main vertical layout: top (55%) | AI panel (20%) | raw feed (25%)
     let main_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
+        .constraints([
+            Constraint::Percentage(50),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+        ])
         .split(size);
 
     // Top panel: left (price + chart) | right (book + tape)
@@ -987,7 +1128,8 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
     draw_sparkline(f, left_chunks[1], state);
     draw_order_book(f, right_chunks[0], state);
     draw_trade_tape(f, right_chunks[1], state);
-    draw_raw_feed(f, main_chunks[1], state);
+    draw_llm_panel(f, main_chunks[1], state);
+    draw_raw_feed(f, main_chunks[2], state);
 }
 
 fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
@@ -1030,6 +1172,12 @@ fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
         Span::styled("● BIN", Style::default().fg(Color::Green))
     } else {
         Span::styled("○ BIN", Style::default().fg(Color::DarkGray))
+    };
+
+    let llm_indicator = if state.llm_connected {
+        Span::styled("● LLM", Style::default().fg(Color::Green))
+    } else {
+        Span::styled("○ LLM", Style::default().fg(Color::DarkGray))
     };
 
     // Edge signal line
@@ -1087,6 +1235,8 @@ fn draw_price_header(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
             rtds_indicator,
             Span::raw(" "),
             binance_indicator,
+            Span::raw(" "),
+            llm_indicator,
         ]),
         Line::from(vec![
             Span::styled(
@@ -1361,6 +1511,119 @@ fn draw_trade_tape(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
     f.render_widget(paragraph, inner);
 }
 
+fn draw_llm_panel(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let analysis = &state.llm_analysis;
+
+    // Signal badge color
+    let (signal_color, signal_bg) = match analysis.signal.as_str() {
+        "LONG" => (Color::Black, Color::Green),
+        "SHORT" => (Color::Black, Color::Red),
+        _ => (Color::Black, Color::DarkGray),
+    };
+
+    let confidence_color = match analysis.confidence.as_str() {
+        "HIGH" => Color::Green,
+        "MEDIUM" => Color::Yellow,
+        _ => Color::DarkGray,
+    };
+
+    let age_secs = analysis.timestamp.elapsed().as_secs();
+    let age_str = if age_secs < 60 {
+        format!("{}s ago", age_secs)
+    } else {
+        format!("{}m ago", age_secs / 60)
+    };
+
+    let title = format!(
+        " AI Signal [Llama 3.2] | {} ",
+        state.llm_status
+    );
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            title,
+            if state.llm_connected {
+                Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            },
+        ))
+        .border_style(if state.llm_connected {
+            Style::default().fg(Color::Magenta)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        });
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Current signal line
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {} ", analysis.signal),
+            Style::default()
+                .fg(signal_color)
+                .bg(signal_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("Confidence: {}", analysis.confidence),
+            Style::default().fg(confidence_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("{}ms  {}", analysis.latency_ms, age_str),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+
+    // Reasoning
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {}", analysis.reasoning),
+            Style::default().fg(Color::White),
+        ),
+    ]));
+
+    // Separator
+    lines.push(Line::from(Span::styled(
+        " ─── history ───",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    // Signal history
+    let max_history = inner.height.saturating_sub(4) as usize;
+    for entry in state.llm_history.iter().rev().take(max_history) {
+        let color = if entry.contains("LONG") {
+            Color::Green
+        } else if entry.contains("SHORT") {
+            Color::Red
+        } else if entry.contains("WARN") {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {}", entry),
+            Style::default().fg(color),
+        )));
+    }
+
+    if state.llm_history.is_empty() && !state.llm_connected {
+        lines.push(Line::from(Span::styled(
+            " Ollama not detected. Run: ollama serve && ollama pull llama3.2:1b",
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: true });
+    f.render_widget(paragraph, inner);
+}
+
 fn draw_raw_feed(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
     let imbalance_json = if state.book.imbalance_alert {
         format!(
@@ -1509,6 +1772,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         binance_ws_loop(binance_state).await;
     });
 
+    // Spawn LLM analysis loop (local Ollama)
+    if !cli.no_llm {
+        let llm_state = state.clone();
+        let llm_model = cli.llm_model.clone();
+        let ollama_url = cli.ollama_url.clone();
+        let llm_interval = cli.llm_interval;
+        eprintln!("LLM: {} @ {} (every {}s)", llm_model, ollama_url, llm_interval);
+        tokio::spawn(async move {
+            llm_loop(llm_state, llm_model, ollama_url, llm_interval).await;
+        });
+    } else {
+        eprintln!("LLM: disabled (--no-llm)");
+    }
+
     if headless {
         // Headless mode: output JSON snapshots to stdout (for Railway / server deploy)
         eprintln!("Running in headless mode (JSON output to stdout)");
@@ -1538,10 +1815,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     "alert": s.book.imbalance_alert,
                     "direction": s.book.imbalance_direction,
                 },
+                "llm": {
+                    "signal": s.llm_analysis.signal,
+                    "confidence": s.llm_analysis.confidence,
+                    "reasoning": s.llm_analysis.reasoning,
+                    "latency_ms": s.llm_analysis.latency_ms,
+                },
                 "feeds": {
                     "clob": s.connected,
                     "rtds": s.rtds_connected,
                     "binance": s.binance_connected,
+                    "llm": s.llm_connected,
                 },
                 "trades_count": s.trades.len(),
                 "last_trade": s.trades.back().map(|t| serde_json::json!({

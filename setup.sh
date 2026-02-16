@@ -46,7 +46,32 @@ fi
 # Make sure cargo is on PATH for this session
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# 3. Build Claw
+# 3. Ollama (local LLM server)
+if command -v ollama &>/dev/null; then
+    step "Ollama already installed: $(ollama --version 2>/dev/null || echo 'installed')"
+else
+    step "Installing Ollama..."
+    curl -fsSL https://ollama.com/install.sh | sh
+    step "Ollama installed."
+fi
+
+# Start Ollama daemon if not running
+if ! curl -s http://localhost:11434/api/tags &>/dev/null; then
+    step "Starting Ollama daemon..."
+    ollama serve &>/dev/null &
+    sleep 3
+fi
+
+# Pull Llama 3.2 1B if not already present
+if ollama list 2>/dev/null | grep -q "llama3.2:1b"; then
+    step "Llama 3.2 1B model already pulled."
+else
+    step "Pulling Llama 3.2 1B model (~770MB)..."
+    ollama pull llama3.2:1b
+    step "Model ready."
+fi
+
+# 4. Build Claw
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
@@ -65,7 +90,7 @@ else
     fail "Build failed. Check errors above."
 fi
 
-# 4. Add alias to shell profile
+# 5. Add alias to shell profile
 SHELL_RC="$HOME/.bashrc"
 if [ -n "$ZSH_VERSION" ] || [ "$SHELL" = "$(which zsh 2>/dev/null)" ]; then
     SHELL_RC="$HOME/.zshrc"
@@ -94,5 +119,6 @@ echo ""
 echo "  Headless JSON:  ./run.sh --headless"
 echo "  Or:             claw-headless"
 echo ""
+echo "  LLM model:      ollama run llama3.2:1b"
 echo "  Reload shell:   source $SHELL_RC"
 echo ""

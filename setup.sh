@@ -63,11 +63,11 @@ if ! curl -s http://localhost:11434/api/tags &>/dev/null; then
 fi
 
 # Pull Llama 3.2 1B if not already present
-if ollama list 2>/dev/null | grep -q "llama3.2:1b"; then
+if ollama list 2>/dev/null | grep -q "qwen2.5-coder:14b"; then
     step "Llama 3.2 1B model already pulled."
 else
     step "Pulling Llama 3.2 1B model (~770MB)..."
-    ollama pull llama3.2:1b
+    ollama pull qwen2.5-coder:14b
     step "Model ready."
 fi
 
@@ -119,6 +119,6 @@ echo ""
 echo "  Headless JSON:  ./run.sh --headless"
 echo "  Or:             claw-headless"
 echo ""
-echo "  LLM model:      ollama run llama3.2:1b"
+echo "  LLM model:      ollama run qwen2.5-coder:14b"
 echo "  Reload shell:   source $SHELL_RC"
 echo ""

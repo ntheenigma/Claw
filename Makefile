@@ -32,7 +32,7 @@ llm-stop:
 
 # Pull/update the Llama model
 llm-pull:
-	ollama pull llama3.2:1b
+	ollama pull qwen2.5-coder:14b
 
 # Test LLM connection
 llm-test:

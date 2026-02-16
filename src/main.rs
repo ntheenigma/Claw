@@ -59,7 +59,7 @@ struct Cli {
     headless: bool,
 
     /// Ollama model name for local LLM analysis
-    #[arg(long, env = "CLAW_LLM_MODEL", default_value = "llama3.2:1b")]
+    #[arg(long, env = "CLAW_LLM_MODEL", default_value = "qwen2.5-coder:14b")]
     llm_model: String,
 
     /// Ollama server URL
@@ -1535,7 +1535,7 @@ fn draw_llm_panel(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
     };
 
     let title = format!(
-        " AI Signal [Llama 3.2] | {} ",
+        " AI Signal [Qwen 2.5 Coder] | {} ",
         state.llm_status
     );
 
@@ -1615,7 +1615,7 @@ fn draw_llm_panel(f: &mut ratatui::Frame, area: Rect, state: &AppState) {
 
     if state.llm_history.is_empty() && !state.llm_connected {
         lines.push(Line::from(Span::styled(
-            " Ollama not detected. Run: ollama serve && ollama pull llama3.2:1b",
+            " Ollama not detected. Run: ollama serve && ollama pull qwen2.5-coder:14b",
             Style::default().fg(Color::Yellow),
         )));
     }

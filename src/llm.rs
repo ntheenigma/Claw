@@ -99,11 +99,11 @@ impl LlmClient {
     pub fn new(model: Option<String>, ollama_url: Option<String>) -> Self {
         Self {
             client: Client::builder()
-                .timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(120))
                 .build()
                 .expect("Failed to build HTTP client"),
             base_url: ollama_url.unwrap_or_else(|| "http://localhost:11434".to_string()),
-            model: model.unwrap_or_else(|| "llama3.2:1b".to_string()),
+            model: model.unwrap_or_else(|| "qwen2.5-coder:14b".to_string()),
             last_analysis: LlmAnalysis::default(),
             connected: false,
             status: "LLM: waiting...".to_string(),
@@ -149,7 +149,7 @@ impl LlmClient {
             stream: false,
             options: OllamaOptions {
                 temperature: 0.3,
-                num_predict: 150,
+                num_predict: 200,
                 top_p: 0.9,
             },
         };
